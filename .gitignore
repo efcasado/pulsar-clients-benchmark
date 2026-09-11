@@ -1,0 +1,8 @@
+/results/
+**/__pycache__/
+/elixir/_build/
+/elixir/deps/
+/java/target/
+/go/pulsar-benchmark-go
+erl_crash.dump
+.DS_Store

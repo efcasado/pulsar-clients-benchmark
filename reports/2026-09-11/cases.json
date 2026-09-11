@@ -1,0 +1,21 @@
+{
+  "defaults": {
+    "messages": 100000,
+    "warmup": 10000,
+    "size": 1024,
+    "partitions": 1,
+    "concurrency": 100,
+    "batching": false,
+    "batch_size": 100,
+    "batch_delay_ms": 5,
+    "compression": "none",
+    "payload": "zero",
+    "receiver_queue": 1000,
+    "timeout_ms": 30000
+  },
+  "cases": {
+    "unbatched": {},
+    "batched": {"batching": true},
+    "batched-zstd": {"batching": true, "compression": "zstd"}
+  }
+}
