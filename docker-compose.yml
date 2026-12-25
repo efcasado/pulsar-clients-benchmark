@@ -1,125 +1,45 @@
 name: pulsar-clients-benchmark
 
-x-broker: &broker
-  cpus: 1.0
-  mem_limit: 1536m
-  memswap_limit: 1536m
-  restart: on-failure
-  environment: &broker-environment
-    metadataStoreUrl: zk:zookeeper:2181
-    zookeeperServers: zookeeper:2181
-    clusterName: cluster-a
-    managedLedgerDefaultEnsembleSize: 1
-    managedLedgerDefaultWriteQuorum: 1
-    managedLedgerDefaultAckQuorum: 1
-    PULSAR_MEM: -Xms512m -Xmx512m -XX:MaxDirectMemorySize=256m
-  depends_on:
-    zookeeper:
-      condition: service_healthy
-    bookie:
-      condition: service_started
-  command: bash -c "bin/apply-config-from-env.py conf/broker.conf && exec bin/pulsar broker"
-  healthcheck: &broker-healthcheck
-    interval: 10s
-    timeout: 5s
-    retries: 5
+# Clients and Pulsar are pinned to different CPUs so that neither takes time from the other.
+# A client has a single CPU, so any time that CPU is idle was spent waiting for Pulsar.
+x-client: &client
+  profiles: [client]
+  cpuset: "0"
+  mem_limit: 2g
+  memswap_limit: 2g
 
 services:
-  zookeeper:
-    cpus: 0.5
-    mem_limit: 768m
-    memswap_limit: 768m
-    image: apachepulsar/pulsar:4.2.4
-    restart: on-failure
+  pulsar:
+    image: apachepulsar/pulsar:5.0.2
+    cpuset: "1-4"
+    mem_limit: 6g
+    memswap_limit: 6g
     environment:
-      metadataStoreUrl: zk:zookeeper:2181
-      PULSAR_MEM: -Xms256m -Xmx256m -XX:MaxDirectMemorySize=256m
-    command:
-      - bash
-      - -c
-      - |
-        bin/apply-config-from-env.py conf/zookeeper.conf && \
-        bin/generate-zookeeper-config.sh conf/zookeeper.conf && \
-        exec bin/pulsar zookeeper
+      PULSAR_MEM: -Xms2g -Xmx2g -XX:MaxDirectMemorySize=3g
+      # Every drain reads the topic from the start through a subscription of its own.
+      defaultRetentionTimeInMinutes: -1
+      defaultRetentionSizeInMB: -1
+    # Standalone runs without a load balancer, so nothing unloads the topic during a run.
+    command: >
+      bash -c "bin/apply-config-from-env.py conf/standalone.conf &&
+      exec bin/pulsar standalone --advertised-address pulsar --no-functions-worker --no-stream-storage"
     healthcheck:
-      test: ["CMD", "bin/pulsar-zookeeper-ruok.sh"]
-      interval: 10s
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/admin/v2/persistent/public/default"]
+      interval: 2s
       timeout: 5s
-      retries: 30
+      retries: 60
 
-  pulsar-init:
-    image: apachepulsar/pulsar:4.2.4
-    command:
-      - bash
-      - -c
-      - |
-        bin/pulsar initialize-cluster-metadata \
-        --cluster cluster-a \
-        --zookeeper zookeeper:2181 \
-        --configuration-store zookeeper:2181 \
-        --web-service-url http://broker1:8080 \
-        --broker-service-url pulsar://broker1:6650
-    depends_on:
-      zookeeper:
-        condition: service_healthy
+  elixir:
+    <<: *client
+    build:
+      context: elixir
+      additional_contexts:
+        pulsar_elixir: ${PULSAR_ELIXIR:-https://github.com/efcasado/pulsar-elixir.git#v4.0.0}
 
-  bookie:
-    cpus: 2.0
-    mem_limit: 1536m
-    memswap_limit: 1536m
-    image: apachepulsar/pulsar:4.2.4
-    restart: on-failure
-    environment:
-      clusterName: cluster-a
-      zkServers: zookeeper:2181
-      metadataServiceUri: metadata-store:zk:zookeeper:2181
-      advertisedAddress: bookie
-      journalDirectories: /tmp/bookie/journal
-      ledgerDirectories: /tmp/bookie/ledgers
-      journalSyncData: "false"
-      BOOKIE_MEM: -Xms512m -Xmx512m -XX:MaxDirectMemorySize=256m
-    depends_on:
-      zookeeper:
-        condition: service_healthy
-      pulsar-init:
-        condition: service_completed_successfully
-    command: bash -c "bin/apply-config-from-env.py conf/bookkeeper.conf && exec bin/pulsar bookie"
-    healthcheck:
-      test: ["CMD", "bin/bookkeeper", "shell", "bookiesanity"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+  go:
+    <<: *client
+    build: go
 
-  broker1:
-    <<: *broker
-    image: apachepulsar/pulsar:4.2.4
-    hostname: broker1
-    environment:
-      <<: *broker-environment
-      advertisedAddress: broker1
-      advertisedListeners: external:pulsar://broker1:6650
-      brokerServicePort: 6650
-      webServicePort: 8080
-    ports:
-      - "6650:6650"
-      - "8080:8080"
-    healthcheck:
-      <<: *broker-healthcheck
-      test: ["CMD", "curl", "-f", "http://localhost:8080/metrics/health"]
-
-  broker2:
-    <<: *broker
-    image: apachepulsar/pulsar:4.2.4
-    hostname: broker2
-    environment:
-      <<: *broker-environment
-      advertisedAddress: broker2
-      advertisedListeners: external:pulsar://broker2:6651
-      brokerServicePort: 6651
-      webServicePort: 8081
-    ports:
-      - "6651:6651"
-      - "8081:8081"
-    healthcheck:
-      <<: *broker-healthcheck
-      test: ["CMD", "curl", "-f", "http://localhost:8081/metrics/health"]
+  java:
+    <<: *client
+    build: java

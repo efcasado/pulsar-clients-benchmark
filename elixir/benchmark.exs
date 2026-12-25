@@ -1,206 +1,120 @@
-defmodule Benchmark.Consumer do
+defmodule Measurement do
+  @moduledoc false
+  defstruct [:started, :cpu, per_second: %{}, latency: %{}]
+
+  def start, do: %__MODULE__{cpu: cpu_us(), started: now()}
+
+  def count(m, messages) do
+    second = div(now() - m.started, 1_000_000)
+    %{m | per_second: Map.update(m.per_second, second, messages, &(&1 + messages))}
+  end
+
+  def latency(m, us), do: %{m | latency: Map.update(m.latency, us, 1, &(&1 + 1))}
+
+  def merge(a, b) do
+    add = fn _key, x, y -> x + y end
+    %{a | per_second: Map.merge(a.per_second, b.per_second, add), latency: Map.merge(a.latency, b.latency, add)}
+  end
+
+  def finish(m) do
+    %{
+      version: to_string(Application.spec(:pulsar, :vsn)),
+      duration_us: now() - m.started,
+      cpu_us: cpu_us() - m.cpu,
+      memory_peak: "/sys/fs/cgroup/memory.peak" |> File.read!() |> String.trim() |> String.to_integer(),
+      per_second: m.per_second,
+      latency_us: m.latency
+    }
+  end
+
+  def now, do: System.monotonic_time(:microsecond)
+
+  defp cpu_us do
+    ["usage_usec", us | _] = "/sys/fs/cgroup/cpu.stat" |> File.read!() |> String.split()
+    String.to_integer(us)
+  end
+end
+
+defmodule Drain do
   @moduledoc false
   use Pulsar.Consumer.Callback
 
-  def init(opts, _context), do: {:ok, Map.merge(opts, %{seen: 0, started: false})}
+  def init(config, _context), do: {:ok, %{config: config, seen: 0, measurement: nil}}
 
-  def handle_message(message, state) do
-    if byte_size(message.payload) != state.size do
-      send(state.parent, {:failed, "unexpected payload size"})
-      raise "unexpected payload size"
+  def handle_message(message, %{config: c} = state) do
+    true = byte_size(message.payload) == c["size"]
+    state = %{state | seen: state.seen + 1}
+    measured = state.seen - c["warmup"]
+
+    cond do
+      measured == 0 ->
+        {:ok, %{state | measurement: Measurement.start()}}
+
+      measured > 0 and rem(measured, 100) == 0 ->
+        measurement = Measurement.count(state.measurement, 100)
+        if measured == c["messages"], do: send(c.parent, {:result, Measurement.finish(measurement)})
+        {:ok, %{state | measurement: measurement}}
+
+      true ->
+        {:ok, state}
     end
-
-    state =
-      if state.seen == state.warmup and not state.started do
-        send(state.parent, {:ready, self()})
-
-        receive do
-          :measure -> %{state | started: true}
-        after
-          state.timeout_ms -> raise "consumer start barrier timed out"
-        end
-      else
-        state
-      end
-
-    seen = state.seen + 1
-    if seen == state.warmup + state.messages, do: send(self(), :finished)
-    {:ok, %{state | seen: seen}}
-  end
-
-  # This runs after the final callback's automatic acknowledgement has been submitted.
-  def handle_info(:finished, state) do
-    send(state.parent, {:finished, System.monotonic_time(:microsecond)})
-    {:noreply, state}
-  end
-
-  def handle_invalid_message(_message, state) do
-    send(state.parent, {:failed, "invalid message"})
-    {:noreply, state}
   end
 end
 
 defmodule Benchmark do
   @moduledoc false
-  import Bitwise
+  def run(%{"operation" => "consumer"} = c) do
+    queue = c["receiver_queue"]
 
-  def run(c) do
-    Logger.configure(level: :warning)
-    {:ok, _} = Pulsar.Client.start_link(name: :benchmark, host: c["url"])
+    {:ok, _consumer} =
+      Pulsar.Consumer.start(c["topic"], c["subscription"], Drain,
+        subscription_type: :shared,
+        initial_position: :earliest,
+        flow_initial: queue,
+        flow_threshold: div(queue, 2),
+        flow_refill: div(queue, 2),
+        init_args: Map.put(c, :parent, self())
+      )
 
-    result =
-      try do
-        case c["operation"] do
-          "producer" -> produce(c)
-          "consumer" -> consume(c)
-        end
-      after
-        Pulsar.Client.stop(:benchmark)
-      end
-
-    IO.puts(Jason.encode!(result))
+    receive do: ({:result, result} -> result)
   end
 
-  defp produce(c) do
+  def run(%{"operation" => "producer"} = c) do
     {:ok, producer} =
-      Pulsar.Producer.start(
-        client: :benchmark,
-        topic: c["topic"],
+      Pulsar.Producer.start(c["topic"],
         batch_enabled: c["batching"],
         batch_size: c["batch_size"],
         flush_interval: c["batch_delay_ms"],
-        compression: if(c["compression"] == "zstd", do: :zstd, else: :none),
-        max_pending_messages: c["concurrency"],
-        send_timeout: c["timeout_ms"]
+        compression: String.to_existing_atom(c["compression"]),
+        max_pending_messages: c["concurrency"]
       )
 
-    :ok = Pulsar.Producer.await_ready(producer, timeout: c["timeout_ms"])
-    payload = payload(c["size"], c["payload"])
-    phase(producer, payload, c["warmup"], c, false)
-    phase(producer, payload, c["messages"], c, true)
+    :ok = Pulsar.Producer.await_ready(producer, timeout: 60_000)
+    send_all(producer, c["warmup"], c)
+    producer |> send_all(c["messages"], c) |> Measurement.finish()
   end
 
-  defp phase(producer, payload, count, c, measured) do
-    parent = self()
-    workers = min(c["concurrency"], count)
+  # Each of the concurrent senders waits for its message to be acknowledged before sending the next.
+  defp send_all(producer, messages, c) do
+    payload = :binary.copy(<<0>>, c["size"])
+    measurement = Measurement.start()
 
-    tasks =
-      for index <- indices(workers) do
-        Task.async(fn ->
-          send(parent, {:ready, self()})
-          receive do: (:measure -> :ok)
-
-          histogram =
-            Enum.reduce(indices(share(count, workers, index)), %{}, fn _, histogram ->
-              before = now()
-              {:ok, _} = Pulsar.Producer.send(producer, payload, timeout: c["timeout_ms"])
-              latency = now() - before
-              Map.update(histogram, latency, 1, &(&1 + 1))
-            end)
-
-          {now(), histogram}
+    1..c["concurrency"]
+    |> Enum.map(fn _ ->
+      Task.async(fn ->
+        Enum.reduce(1..div(messages, c["concurrency"]), measurement, fn _, m ->
+          before = Measurement.now()
+          {:ok, _id} = Pulsar.Producer.send(producer, payload)
+          m |> Measurement.latency(Measurement.now() - before) |> Measurement.count(1)
         end)
-      end
-
-    ready = Enum.map(tasks, fn _ -> wait_ready(c["timeout_ms"]) end)
-    if measured, do: monitor("START")
-    started = now()
-    Enum.each(ready, &send(&1, :measure))
-    results = Task.await_many(tasks, :infinity)
-    if measured, do: monitor("STOP")
-    ended = results |> Enum.map(&elem(&1, 0)) |> Enum.max(fn -> started end)
-
-    histogram =
-      Enum.reduce(results, %{}, fn {_, histogram}, acc ->
-        Map.merge(acc, histogram, fn _, left, right -> left + right end)
       end)
-
-    %{messages: count, duration_us: ended - started, latency_us: histogram}
+    end)
+    |> Task.await_many(:infinity)
+    |> Enum.reduce(measurement, &Measurement.merge(&2, &1))
   end
-
-  defp consume(c) do
-    roots =
-      for partition <- indices(c["partitions"]) do
-        {:ok, consumer} =
-          Pulsar.Consumer.start(
-            client: :benchmark,
-            topic: "#{c["topic"]}-partition-#{partition}",
-            subscription_name: "benchmark",
-            subscription_type: :shared,
-            initial_position: :earliest,
-            flow_initial: c["receiver_queue"],
-            flow_threshold: div(c["receiver_queue"], 2),
-            flow_refill: c["receiver_queue"] - div(c["receiver_queue"], 2),
-            callback_module: Benchmark.Consumer,
-            init_args: %{
-              parent: self(),
-              warmup: share(c["warmup"], c["partitions"], partition),
-              messages: share(c["messages"], c["partitions"], partition),
-              size: c["size"],
-              timeout_ms: c["timeout_ms"]
-            }
-          )
-
-        consumer
-      end
-
-    # Reaching the first measured callback proves readiness and completion of warmup.
-    ready = Enum.map(roots, fn _ -> wait_ready(c["timeout_ms"]) end)
-    monitor("START")
-    started = now()
-    Enum.each(ready, &send(&1, :measure))
-
-    ended =
-      roots
-      |> Enum.map(fn _ ->
-        receive do
-          {:finished, ended} -> ended
-          {:failed, reason} -> raise reason
-        after
-          c["timeout_ms"] -> raise "consumer timed out"
-        end
-      end)
-      |> Enum.max()
-
-    monitor("STOP")
-    %{messages: c["messages"], duration_us: ended - started}
-  end
-
-  defp wait_ready(timeout) do
-    receive do
-      {:ready, pid} -> pid
-      {:failed, reason} -> raise reason
-    after
-      timeout -> raise "warmup timed out"
-    end
-  end
-
-  defp payload(size, "zero"), do: :binary.copy(<<0>>, size)
-
-  defp payload(size, "high-entropy") do
-    {bytes, _} =
-      Enum.map_reduce(indices(size), 0xA5A5A5A5, fn _, state ->
-        state = bxor(state, band(state <<< 13, 0xFFFFFFFF))
-        state = bxor(state, state >>> 17)
-        state = band(bxor(state, band(state <<< 5, 0xFFFFFFFF)), 0xFFFFFFFF)
-        {state >>> 24, state}
-      end)
-
-    :erlang.list_to_binary(bytes)
-  end
-
-  defp indices(0), do: []
-  defp indices(count), do: 0..(count - 1)
-  defp share(count, workers, index), do: div(count, workers) + if(index < rem(count, workers), do: 1, else: 0)
-  defp monitor(event) do
-    if System.get_env("MEASURE_CGROUP") == "1" do
-      IO.puts("BENCHMARK_" <> event)
-      "continue\n" = IO.gets("")
-    end
-  end
-
-  defp now, do: System.monotonic_time(:microsecond)
 end
 
-[path] = System.argv()
-path |> File.read!() |> Jason.decode!() |> Benchmark.run()
+Logger.configure(level: :warning)
+[config] = System.argv()
+{:ok, _client} = Pulsar.Client.start_link(host: "pulsar://pulsar:6650")
+config |> JSON.decode!() |> Benchmark.run() |> JSON.encode!() |> IO.puts()

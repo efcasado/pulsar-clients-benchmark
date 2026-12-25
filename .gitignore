@@ -1,8 +1,8 @@
-**/__pycache__/
+__pycache__/
+.DS_Store
+# Local builds
 /elixir/_build/
 /elixir/deps/
 /java/target/
 /go/pulsar-benchmark-go
-erl_crash.dump
-.DS_Store
 /_site/
