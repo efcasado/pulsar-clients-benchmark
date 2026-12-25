@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean, median, pstdev
@@ -12,12 +11,16 @@ import subprocess
 ROOT = Path(__file__).parent
 CLIENTS = ["elixir", "go", "java"]
 
-SETTINGS = {"size": 1024, "concurrency": 100, "receiver_queue": 1000, "batch_size": 100, "batch_delay_ms": 5}
+SETTINGS = {"size": 1024, "receiver_queue": 1000, "batch_size": 100, "batch_delay_ms": 5}
 # Messages measured in each run. A fifth as many are handled first, as a warmup.
 CASES = {
-    "unbatched": {"batching": False, "compression": "none", "producer": 200_000, "consumer": 1_000_000},
-    "batched": {"batching": True, "compression": "none", "producer": 200_000, "consumer": 4_000_000},
-    "batched-zstd": {"batching": True, "compression": "zstd", "producer": 200_000, "consumer": 5_000_000},
+    "unbatched": {"batching": False, "compression": "none", "concurrency": 100,
+                  "producer": 400_000, "consumer": 1_000_000},
+    # Enough senders to keep several batches in flight.
+    "batched": {"batching": True, "compression": "none", "concurrency": 1000,
+                "producer": 1_500_000, "consumer": 4_000_000},
+    "batched-zstd": {"batching": True, "compression": "zstd", "concurrency": 1000,
+                     "producer": 1_500_000, "consumer": 5_000_000},
 }
 
 
@@ -58,26 +61,31 @@ def summarize(raw, messages):
     return summary
 
 
-def run_case(operation, case, clients, repetitions):
+def elixir_source():
+    """Where pulsar-elixir is built from, and a version that tells apart commits between releases."""
+    config = json.loads(compose("--profile", "client", "config", "--format", "json", stdout=subprocess.PIPE).stdout)
+    source = config["services"]["elixir"]["build"]["additional_contexts"]["pulsar_elixir"]
+    ref = source.partition("#")[2]
+    return source, ref[:7] if len(ref) == 40 else ref or "checkout"
+
+
+def run_case(operation, case, clients):
     settings = CASES[case]
     messages = settings[operation]
-    config = SETTINGS | {key: settings[key] for key in ("batching", "compression")}
+    config = SETTINGS | {key: settings[key] for key in ("batching", "compression", "concurrency")}
     config |= {"operation": operation, "topic": "drain", "messages": messages, "warmup": messages // 5}
 
-    # A new broker for every case, so none inherits another's data.
+    # A new broker each time, so that data does not accumulate from one repetition to the next.
     compose("up", "--detach", "--wait", "pulsar")
     try:
         if operation == "consumer":
             print(f"{case}: filling the topic", flush=True)
             run_client("go", config | {"operation": "producer", "concurrency": 1000})
-        for repetition in range(repetitions):
-            offset = repetition % len(clients)
-            for client in clients[offset:] + clients[:offset]:
-                name = f"{client}-{repetition}"
-                own = {"subscription": name} if operation == "consumer" else {"topic": name}
-                result = summarize(run_client(client, config | own), messages)
-                print(f"{operation} {case} {name}: {result}", flush=True)
-                yield {"operation": operation, "case": case, "client": client} | result
+        for client in clients:
+            own = {"subscription": client} if operation == "consumer" else {"topic": client}
+            result = summarize(run_client(client, config | own), messages)
+            print(f"{operation} {case} {client}: {result}", flush=True)
+            yield {"operation": operation, "case": case, "client": client} | result
     finally:
         compose("down", "--volumes")
 
@@ -105,13 +113,21 @@ def main():
     operations = [args.operation] if args.operation else ["consumer", "producer"]
 
     compose("build", *CLIENTS)
-    runs = [run for operation in operations for case in args.cases
-            for run in run_case(operation, case, args.clients, args.repetitions)]
+    source, elixir_version = elixir_source()
+    runs = []
+    for operation in operations:
+        for case in args.cases:
+            for repetition in range(args.repetitions):
+                first = repetition % len(args.clients)
+                runs += run_case(operation, case, args.clients[first:] + args.clients[:first])
+    for run in runs:
+        if run["client"] == "elixir":
+            run["version"] = elixir_version
     docker = json.loads(subprocess.check_output(["docker", "info", "--format", "{{json .}}"]))
     args.output.write_text(json.dumps({
         "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "docker": {key: docker[key] for key in ("ServerVersion", "OperatingSystem", "Architecture", "NCPU", "MemTotal")},
-        "elixir_source": os.environ.get("PULSAR_ELIXIR", "release"),
+        "elixir_source": source,
         "settings": SETTINGS,
         "cases": CASES,
         "runs": runs,

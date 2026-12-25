@@ -7,7 +7,7 @@ Compares the throughput, CPU cost and memory use of Apache Pulsar clients:
 
 ## Run
 
-You need Docker with at least 5 CPUs and 8 GiB of memory, and Python or [mise](https://mise.jdx.dev).
+You need Docker with at least 5 CPUs, 8 GiB of memory and 10 GB of free disk, and Python or [mise](https://mise.jdx.dev).
 
 ```sh
 python3 run.py                                        # everything, into docs/results.json
@@ -15,11 +15,12 @@ python3 run.py consumer --clients elixir java         # part of it
 python3 run.py consumer --cases batched --repetitions 1 --output /tmp/results.json
 ```
 
-`PULSAR_ELIXIR` selects another pulsar-elixir, either a checkout or a Git reference:
+pulsar-elixir is built from the commit in `docker-compose.yml`. `PULSAR_ELIXIR` selects another one,
+either a checkout or a Git reference:
 
 ```sh
 PULSAR_ELIXIR=../pulsar-elixir python3 run.py --clients elixir
-PULSAR_ELIXIR=https://github.com/efcasado/pulsar-elixir.git#main python3 run.py --clients elixir
+PULSAR_ELIXIR=https://github.com/efcasado/pulsar-elixir.git#v4.0.0 python3 run.py --clients elixir
 ```
 
 The run stops at the first failure and writes results only when it completes. To see them as a page:
@@ -32,17 +33,18 @@ GitHub Pages can publish the same page from the `docs` folder of `main`.
 
 ## How it works
 
-`run.py` starts a new standalone Pulsar for each case, runs the clients one at a time, and removes
-it. It publishes no ports on the host. Each client is a small program in a container, which takes
+`run.py` starts a new standalone Pulsar for each repetition of a case, runs the clients one at a
+time, and removes it. It publishes no ports on the host. Each client is a small program in a container, which takes
 its settings as JSON and prints its measurements as JSON.
 
 `docker-compose.yml` sets the versions and resources. Pulsar has 4 CPUs and 6 GiB. A client has one
 CPU of its own and 2 GiB.
 
-- **Consumer:** the Go client fills a topic once per case. Each run then drains it from the start
+- **Consumer:** the Go client fills a topic. Each client then drains it from the start
   through a new shared subscription, with one consumer that acknowledges every message.
-- **Producer:** 100 concurrent senders publish through one producer, to a new topic for each run.
-  Each waits for its message to be acknowledged before it sends the next.
+- **Producer:** concurrent senders publish through one producer, to a topic of the client's own.
+  Each waits for its message to be acknowledged before it sends the next. There are 100 senders, or
+  1,000 with batching, so that several batches of 100 messages can be in flight.
 
 Each run first handles a fifth as many messages, unmeasured, as a warmup. The cases, message counts
 and client settings are at the top of `run.py`. To add a client, add its program, its service in
@@ -67,9 +69,10 @@ is still comparable.
 Keep in mind that:
 
 - Clients share the receiver queue, batching and concurrency settings. Everything else is each
-  client's default, including how it groups acknowledgements. pulsar-elixir 4.0.0 sends each one
-  separately, whereas Go and Java group them.
+  client's default, including how it groups acknowledgements.
 - With one CPU, the JVM chooses its serial garbage collector.
+- Pulsar does not write messages to its journal, so producers see lower latency than they would
+  with a durable setup.
 - Payloads are zeros, which compress far better than real data.
 - Docker Desktop pins containers to its virtual machine's CPUs, not to the host's.
 - Three repetitions on one machine show large differences, not small ones.

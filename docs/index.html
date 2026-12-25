@@ -42,7 +42,7 @@
 
   document.querySelector("#about").textContent =
     `${date} · ${docker.OperatingSystem} ${docker.ServerVersion}, ${docker.Architecture}, ${docker.NCPU} CPUs` +
-    ` · pulsar-elixir from ${elixir_source} · medians of each client's runs`;
+    ` · pulsar-elixir built from ${elixir_source} · medians of each client's runs`;
 
   for (const [operation, own] of Map.groupBy(runs, run => run.operation)) {
     const shown = columns.filter(([, field]) => own.some(run => run[field] != null));
