@@ -1,0 +1,10 @@
+[tools]
+python = "3.13.15"
+
+[tasks.benchmark]
+description = "Run client benchmarks and replace results.json"
+run = "python scripts/run.py"
+
+[tasks.site]
+description = "Build the results page"
+run = "python scripts/build_site.py"

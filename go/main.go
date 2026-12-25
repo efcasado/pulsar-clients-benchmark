@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -125,7 +126,7 @@ func produce(client pulsar.Client, c config) (result, error) {
 			payload[i] = byte(state >> 24)
 		}
 	}
-	phase := func(count int) (result, error) {
+	phase := func(count int, measured bool) (result, error) {
 		workers := min(c.Concurrency, count)
 		ready, done := make(chan struct{}, workers), make(chan completion, workers)
 		start := make(chan struct{})
@@ -154,10 +155,14 @@ func produce(client pulsar.Client, c config) (result, error) {
 		for i := 0; i < workers; i++ {
 			<-ready
 		}
+		if measured {
+			monitor("START")
+		}
 		started := time.Now()
 		close(start)
 		output := result{Messages: count, LatencyUS: make(map[int64]int)}
 		var failure error
+		completions := make([]completion, 0, workers)
 		for i := 0; i < workers; i++ {
 			finished := <-done
 			if finished.err != nil {
@@ -165,16 +170,22 @@ func produce(client pulsar.Client, c config) (result, error) {
 				continue
 			}
 			output.DurationUS = max(output.DurationUS, finished.ended.Sub(started).Microseconds())
+			completions = append(completions, finished)
+		}
+		if measured {
+			monitor("STOP")
+		}
+		for _, finished := range completions {
 			for bucket, n := range finished.latencies {
 				output.LatencyUS[bucket] += n
 			}
 		}
 		return output, failure
 	}
-	if _, err := phase(c.Warmup); err != nil {
+	if _, err := phase(c.Warmup, false); err != nil {
 		return result{}, err
 	}
-	return phase(c.Messages)
+	return phase(c.Messages, c.Operation != "prepare")
 }
 
 func subscribe(client pulsar.Client, c config, topic string) (pulsar.Consumer, error) {
@@ -248,6 +259,7 @@ func consume(client pulsar.Client, c config) (result, error) {
 			return result{}, err
 		}
 	}
+	monitor("START")
 	started := time.Now()
 	close(start)
 	output := result{Messages: c.Messages}
@@ -258,5 +270,19 @@ func consume(client pulsar.Client, c config) (result, error) {
 		}
 		output.DurationUS = max(output.DurationUS, finished.ended.Sub(started).Microseconds())
 	}
+	monitor("STOP")
 	return output, nil
+}
+
+var control = bufio.NewReader(os.Stdin)
+
+func monitor(event string) {
+	if os.Getenv("MEASURE_CGROUP") != "1" {
+		return
+	}
+	fmt.Println("BENCHMARK_" + event)
+	line, err := control.ReadString('\n')
+	if err != nil || line != "continue\n" {
+		panic("monitor handshake failed")
+	}
 }

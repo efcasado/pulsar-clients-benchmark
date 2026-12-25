@@ -1,4 +1,6 @@
 import com.google.gson.Gson;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -56,12 +58,12 @@ public final class Benchmark {
         .sendTimeout(c.timeout_ms, TimeUnit.MILLISECONDS)
         .compressionType(c.compression.equals("zstd") ? CompressionType.ZSTD : CompressionType.NONE)
         .create()) {
-      phase(producer, payload, c.warmup, c);
-      return phase(producer, payload, c.messages, c);
+      phase(producer, payload, c.warmup, c, false);
+      return phase(producer, payload, c.messages, c, true);
     }
   }
 
-  static Result phase(Producer<byte[]> producer, byte[] payload, int count, Config c) throws Exception {
+  static Result phase(Producer<byte[]> producer, byte[] payload, int count, Config c, boolean measured) throws Exception {
     int workers = Math.min(c.concurrency, count);
     CountDownLatch ready = new CountDownLatch(workers);
     CountDownLatch start = new CountDownLatch(1);
@@ -83,15 +85,19 @@ public final class Benchmark {
         }));
       }
       ready.await();
+      if (measured) monitor("START");
       long started = System.nanoTime();
       start.countDown();
       long ended = started;
       Map<Long, Integer> histogram = new HashMap<>();
+      List<Completion> completions = new ArrayList<>();
       for (Future<Completion> task : tasks) {
         Completion done = task.get();
         ended = Math.max(ended, done.ended);
-        done.histogram.forEach((bucket, n) -> histogram.merge(bucket, n, Integer::sum));
+        completions.add(done);
       }
+      if (measured) monitor("STOP");
+      for (Completion done : completions) done.histogram.forEach((bucket, n) -> histogram.merge(bucket, n, Integer::sum));
       return new Result(count, (ended - started) / 1_000, histogram);
     }
   }
@@ -137,10 +143,12 @@ public final class Benchmark {
       if (!ready.await(c.timeout_ms, TimeUnit.MILLISECONDS)) {
         throw new IllegalStateException("consumer warmup timed out");
       }
+      monitor("START");
       long started = System.nanoTime();
       start.countDown();
       long ended = started;
       for (Future<Long> task : tasks) ended = Math.max(ended, task.get());
+      monitor("STOP");
       return new Result(c.messages, (ended - started) / 1_000, null);
     } finally {
       start.countDown();
@@ -148,5 +156,12 @@ public final class Benchmark {
       executor.awaitTermination(c.timeout_ms, TimeUnit.MILLISECONDS);
       for (Consumer<byte[]> consumer : consumers) consumer.close();
     }
+  }
+  static final BufferedReader control = new BufferedReader(new InputStreamReader(System.in));
+  static void monitor(String event) throws Exception {
+    if (!"1".equals(System.getenv("MEASURE_CGROUP"))) return;
+    System.out.println("BENCHMARK_" + event);
+    System.out.flush();
+    if (!"continue".equals(control.readLine())) throw new IllegalStateException("monitor handshake failed");
   }
 }

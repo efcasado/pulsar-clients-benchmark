@@ -11,9 +11,7 @@ defmodule PulsarClientsBenchmark.MixProject do
     client =
       case System.get_env("PULSAR_ELIXIR_PATH") do
         nil ->
-          {:pulsar,
-           git: "https://github.com/efcasado/pulsar-elixir.git",
-           ref: "80d2145a0a1b229446ea4e2407fce1e2f05af75a"}
+          {:pulsar, "~> 3.1.1", hex: :pulsar_elixir}
 
         path ->
           {:pulsar, path: Path.expand(path)}

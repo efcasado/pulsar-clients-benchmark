@@ -76,11 +76,11 @@ defmodule Benchmark do
 
     :ok = Pulsar.Producer.await_ready(producer, timeout: c["timeout_ms"])
     payload = payload(c["size"], c["payload"])
-    phase(producer, payload, c["warmup"], c)
-    phase(producer, payload, c["messages"], c)
+    phase(producer, payload, c["warmup"], c, false)
+    phase(producer, payload, c["messages"], c, true)
   end
 
-  defp phase(producer, payload, count, c) do
+  defp phase(producer, payload, count, c, measured) do
     parent = self()
     workers = min(c["concurrency"], count)
 
@@ -103,9 +103,11 @@ defmodule Benchmark do
       end
 
     ready = Enum.map(tasks, fn _ -> wait_ready(c["timeout_ms"]) end)
+    if measured, do: monitor("START")
     started = now()
     Enum.each(ready, &send(&1, :measure))
     results = Task.await_many(tasks, :infinity)
+    if measured, do: monitor("STOP")
     ended = results |> Enum.map(&elem(&1, 0)) |> Enum.max(fn -> started end)
 
     histogram =
@@ -144,6 +146,7 @@ defmodule Benchmark do
 
     # Reaching the first measured callback proves readiness and completion of warmup.
     ready = Enum.map(roots, fn _ -> wait_ready(c["timeout_ms"]) end)
+    monitor("START")
     started = now()
     Enum.each(ready, &send(&1, :measure))
 
@@ -159,6 +162,7 @@ defmodule Benchmark do
       end)
       |> Enum.max()
 
+    monitor("STOP")
     %{messages: c["messages"], duration_us: ended - started}
   end
 
@@ -188,6 +192,13 @@ defmodule Benchmark do
   defp indices(0), do: []
   defp indices(count), do: 0..(count - 1)
   defp share(count, workers, index), do: div(count, workers) + if(index < rem(count, workers), do: 1, else: 0)
+  defp monitor(event) do
+    if System.get_env("MEASURE_CGROUP") == "1" do
+      IO.puts("BENCHMARK_" <> event)
+      "continue\n" = IO.gets("")
+    end
+  end
+
   defp now, do: System.monotonic_time(:microsecond)
 end
 

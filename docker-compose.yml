@@ -1,6 +1,9 @@
 name: pulsar-clients-benchmark
 
 x-broker: &broker
+  cpus: 1.0
+  mem_limit: 1536m
+  memswap_limit: 1536m
   restart: on-failure
   environment: &broker-environment
     metadataStoreUrl: zk:zookeeper:2181
@@ -23,6 +26,9 @@ x-broker: &broker
 
 services:
   zookeeper:
+    cpus: 0.5
+    mem_limit: 768m
+    memswap_limit: 768m
     image: apachepulsar/pulsar:4.2.4
     restart: on-failure
     environment:
@@ -58,6 +64,9 @@ services:
         condition: service_healthy
 
   bookie:
+    cpus: 2.0
+    mem_limit: 1536m
+    memswap_limit: 1536m
     image: apachepulsar/pulsar:4.2.4
     restart: on-failure
     environment:
